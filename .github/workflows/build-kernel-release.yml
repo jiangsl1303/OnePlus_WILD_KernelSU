@@ -963,11 +963,11 @@ jobs:
       - name: 🏷️ Generate and Create New Tag
         run: |
           # Only search for tags starting with this SUSFS version
-          LATEST_MATCHING_TAG=$(gh api repos/$REPO_OWNER/$REPO_NAME/tags \
+          LATEST_MATCHING_TAG=$(gh api "repos/$REPO_OWNER/$REPO_NAME/tags?per_page=100" \
             --jq "[.[] | select(.name | startswith(\"${SUSFS_BASE_VERSION}-r\"))] \
                   | sort_by(.name | split(\"-r\")[1] | tonumber) \
                   | last | .name // empty")
-          
+
           if [ -z "$LATEST_MATCHING_TAG" ]; then
             # No existing release for this version SUSFS → first release
             NEW_TAG="${SUSFS_BASE_VERSION}-r1"
@@ -975,11 +975,14 @@ jobs:
             # Only increment the -r* suffix of the latest release for this version
             NEW_TAG=$(echo "$LATEST_MATCHING_TAG" | awk -F'-r' '{printf "%s-r%d", $1, $2+1}')
           fi
-          
+
           echo "New tag: $NEW_TAG"
           echo "NEW_TAG=${NEW_TAG}" >> $GITHUB_ENV
-          git tag $NEW_TAG
-          git push origin $NEW_TAG
+          # 注意：这里**不能** `git tag && git push origin <tag>`。
+          # 推送 tag 等于把该提交里的 .github/workflows/* 一并"创建"，而 GITHUB_TOKEN
+          # 没有 `workflows` 权限（permissions 里也没有这个键），会被 remote rejected：
+          #   refusing to allow a GitHub App to create or update workflow ... without `workflows` permission
+          # 改为在下一步 `gh release create --target` 里由 REST API 建 tag（不走 git receive-pack）。
 
       - name: 📥 Download Artifacts
         uses: actions/download-artifact@v8
@@ -1366,8 +1369,10 @@ jobs:
 
       - name: 🚀 Create GitHub Release
         run: |
+          # --target 让 REST API 自己建 tag（不打 git push，避开 workflows 权限限制）
           gh release create "${{ env.NEW_TAG }}" \
             --repo "${{ env.REPO_OWNER }}/${{ env.REPO_NAME }}" \
+            --target "${{ github.sha }}" \
             --title "${{ env.RELEASE_NAME }}" \
             --notes-file release_notes.md \
             --draft
