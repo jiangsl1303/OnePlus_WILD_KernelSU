@@ -12,7 +12,7 @@ env:
   EFF_KSU_OPTIONS: ${{ inputs.ksu_options || '[{"type":"ksun","hash":"dev-susfs"}]' }}
   EFF_MAKE_RELEASE: ${{ github.event_name == 'schedule' && (vars.WEEKLY_MAKE_RELEASE || 'true') || (inputs.make_release && 'true' || 'false') }}
   EFF_KSUN_BUILTIN: ${{ github.event_name == 'schedule' && 'true' || (inputs.ksun_susfs_builtin && 'true' || 'false') }}
-  EFF_AUTO_PIN: ${{ github.event_name == 'schedule' && 'true' || (inputs.susfs_auto_pin && 'true' || 'false') }}
+  EFF_AUTO_PIN: ${{ github.event_name == 'schedule' && (vars.WEEKLY_AUTO_PIN || 'false') || (inputs.susfs_auto_pin && 'true' || 'false') }}
   EFF_OPTIMIZE: ${{ inputs.optimize_level || 'O2' }}
   EFF_MLGO: ${{ inputs.mlgo && 'true' || 'false' }}
   EFF_CLEAN: ${{ inputs.clean_build && 'true' || 'false' }}
@@ -59,10 +59,10 @@ on:
         type: boolean
         default: true
       susfs_auto_pin:
-        description: '自动挑 SUSFS 提交：厂商树落后 GKI sublevel，从新到旧 dry-run 试打，选第一个零 reject 的提交'
+        description: '自动挑 SUSFS 提交（默认关）。上游 84/84 全绿用的是 tip + companion fix 补丁；只有确认某个树连 fix 补丁都救不回来时才打开'
         required: false
         type: boolean
-        default: true
+        default: false
       susfs_min_version:
         description: 'auto-pin 的 SUSFS 版本下限（默认 v2.2.0）。老树实在找不到候选时可下调到 v2.1.0 试试'
         required: false
