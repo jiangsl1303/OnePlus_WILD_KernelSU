@@ -331,6 +331,13 @@ jobs:
       - name: Manage Notification Issue
         if: steps.scanner.outputs.changes_found == 'true'
         run: |
+          # 本 fork 关闭了 Issues（has_issues=false），gh issue 会直接报错退出。
+          # 通知只是锦上添花：Issues 不可用时打印到日志并正常结束，不拖垮整轮监控。
+          if [ "$(gh repo view ${{ github.repository }} --json hasIssuesEnabled --jq .hasIssuesEnabled)" != "true" ]; then
+            echo "::notice title=Notification skipped::仓库未启用 Issues，本轮改动仅记录在日志/状态分支"
+            echo "${{ steps.scanner.outputs.log_content }}"
+            exit 0
+          fi
           gh label create "notification" --color "BFD4F2" --repo ${{ github.repository }} --force || true
           DATE_TITLE="Kernel Updates - $(date +'%Y-%m-%d')"
           ISSUE_NUMBER=$(gh issue list --repo ${{ github.repository }} --label "notification" --state "open" --search "$DATE_TITLE" --json number --jq '.[0].number')
