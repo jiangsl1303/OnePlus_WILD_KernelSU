@@ -1052,35 +1052,6 @@ runs:
         echo "✅ KernelSU added (commit: ${KSU_COMMIT_SHA:0:8})"
         echo "::endgroup::"
 
-    - name: 🧭 Auto-pin SUSFS commit (dry-run against this kernel tree)
-      # 一加/厂商树常年落后 GKI sublevel（例：OnePlus 6.12.38 vs GKI 6.12.92），
-      # SUSFS 分支 tip 的内核补丁会成片 .rej。这里从新到旧试打，选第一个零 reject 的提交，
-      # 并把 $SUSFS_FOLDER 直接换成那个提交的归档（后续步骤无需改动）。
-      if: ${{ env.OP_SUSFS == 'true' && inputs.susfs_auto_pin == 'true' }}
-      shell: bash
-      run: |
-        set -uo pipefail
-        echo "::group::Auto-pin SUSFS commit"
-        PICK_JSON=/tmp/susfs-pick.json
-        rm -f "$PICK_JSON"
-        if python3 "${{ github.action_path }}/../../scripts/susfs_pick_commit.py" \
-             --branch "${SUSFS_KERNEL_BRANCH}" \
-             --tree "${COMMON_KERNEL_FOLDER}" \
-             --dest "${SUSFS_FOLDER}" \
-             --max-tries 18 \
-             --min-version "${{ inputs.susfs_min_version }}" \
-             --json-out "$PICK_JSON"; then
-          PICK_SHA="$(python3 -c "import json;print(json.load(open('$PICK_JSON'))['sha'])")"
-          PICK_VER="$(python3 -c "import json;print(json.load(open('$PICK_JSON')).get('version',''))")"
-          echo "SUSFS_BRANCH=$PICK_SHA" >> "$GITHUB_ENV"
-          echo "SUSFS_COMMIT_SHA=$PICK_SHA" >> "$GITHUB_ENV"
-          echo "SUSFS_AUTO_PIN=$PICK_SHA ($PICK_VER)" >> "$GITHUB_ENV"
-          echo "✅ auto-pinned SUSFS to $PICK_SHA ($PICK_VER)"
-        else
-          echo "::warning title=SUSFS auto-pin::所有候选都留 .rej，沿用原始分支 tip（大概率失败，请人工介入）"
-        fi
-        echo "::endgroup::"
-
     - name: Apply SUSFS Patches
       shell: bash
       if: ${{ env.OP_SUSFS == 'true' }}
@@ -1243,6 +1214,39 @@ runs:
           fi
         fi
 
+        # ── auto-pin 必须在这里做：stage-1 兼容引擎已经改过源码，此时 dry-run 才和
+        #    真正应用时的树一致。放在前面（旧位置）会出现"零 reject 的提交 apply 失败"
+        #    （run 45977911020 的 OP-PAD-LITE 选了 v2.3.0 却在应用时失配）。
+        if [ "${{ inputs.susfs_auto_pin }}" = "true" ]; then
+          echo "::group::Auto-pin SUSFS commit"
+          PICK_JSON=/tmp/susfs-pick.json
+          rm -f "$PICK_JSON"
+          if python3 "${{ github.action_path }}/../../scripts/susfs_pick_commit.py" \
+               --branch "${SUSFS_KERNEL_BRANCH}" \
+               --tree "${COMMON_KERNEL_FOLDER}" \
+               --dest "${SUSFS_FOLDER}" \
+               --max-tries 18 \
+               --min-version "${{ inputs.susfs_min_version }}" \
+               --json-out "$PICK_JSON"; then
+            PICK_SHA="$(python3 -c "import json;print(json.load(open('$PICK_JSON'))['sha'])")"
+            PICK_VER="$(python3 -c "import json;print(json.load(open('$PICK_JSON')).get('version',''))")"
+            echo "SUSFS_BRANCH=$PICK_SHA" >> "$GITHUB_ENV"
+            echo "SUSFS_COMMIT_SHA=$PICK_SHA" >> "$GITHUB_ENV"
+            echo "SUSFS_AUTO_PIN=$PICK_SHA ($PICK_VER)" >> "$GITHUB_ENV"
+            # 换了归档：主补丁路径、SUSFS 头/源文件、版本号都要跟着换，否则
+            # 补丁是 v2.3.0 的、susfs.h 还是 tip 的 v2.4.0，编译必炸。
+            MAIN_PATCH="$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${SUSFS_KERNEL_BRANCH}.patch"
+            cp "$SUSFS_FOLDER/kernel_patches/fs/"* "$COMMON_KERNEL_FOLDER/fs/"
+            cp "$SUSFS_FOLDER/kernel_patches/include/linux/"* "$COMMON_KERNEL_FOLDER/include/linux/"
+            susfs_version=$(grep '#define SUSFS_VERSION' "$COMMON_KERNEL_FOLDER/include/linux/susfs.h" | awk -F'"' '{print $2}')
+            echo "SUSVER=$susfs_version" >> "$GITHUB_ENV"
+            echo "✅ auto-pinned SUSFS to $PICK_SHA ($PICK_VER)"
+          else
+            echo "::warning title=SUSFS auto-pin::所有候选都留 .rej，沿用分支 tip（交给 companion fix 补丁兜底）"
+          fi
+          echo "::endgroup::"
+        fi
+
         can_apply() {
           patch --dry-run --forward --batch -p1 < "$1" >/tmp/susfs-dryrun.log 2>&1
         }
@@ -1350,7 +1354,22 @@ runs:
         case "$OP_BRANCH" in
           wild/sm8850|wild/sm8845)
             echo "Applying BBG efisp abl whitelist patch"
-            patch -p1 < "$KERNEL_PATCHES_FOLDER/common/bbg/0001-Enable-abl-and-efisp-flashing-for-efisp-exploit-devices.patch"
+            # 上游 Baseband-guard 会调整 blkdev_helper.c 的 include 布局（例如插入 blk.h），
+            # 补丁上下文就会漂移。允许 3 行模糊；仍失败则回滚该特性并降级，不拖垮整台构建。
+            BBG_EFISP="$KERNEL_PATCHES_FOLDER/common/bbg/0001-Enable-abl-and-efisp-flashing-for-efisp-exploit-devices.patch"
+            BBG_BAK=$(mktemp -d)
+            cp Baseband-guard/blkdev_helper.c Baseband-guard/baseband_guard.h "$BBG_BAK"/ 2>/dev/null || true
+            if patch -p1 --forward -F3 < "$BBG_EFISP"; then
+              echo "✅ efisp/abl 白名单已启用"
+            elif find Baseband-guard -name "*.rej" | grep -q .; then
+              echo "::warning title=BBG efisp::补丁与上游 BBG 不匹配，本次跳过该特性（BBG 本体不受影响）"
+              cp "$BBG_BAK"/blkdev_helper.c "$BBG_BAK"/baseband_guard.h Baseband-guard/ 2>/dev/null || true
+              find Baseband-guard -name "*.rej" -delete 2>/dev/null || true
+              find Baseband-guard -name "*.orig" -delete 2>/dev/null || true
+            else
+              echo "✅ efisp/abl 白名单已启用（hunk 已存在）"
+            fi
+            rm -rf "$BBG_BAK"
           ;;
         esac
         
